@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 import re
@@ -10,6 +11,11 @@ import urllib.request
 import urllib.error
 
 import libretranslate_manager as lt
+from glass_apariencia import (
+    BOTON, BOTON_ACTIVO, LIMITES, TINTA_BOTON, TITULOS_PANELES, VENTANA, aplicar_estilo, etiqueta_tono,
+    TooltipTimestamp, bloque_bajo_raton, guardar_apariencia, leer_apariencia,
+    leer_ventana, migrar_ajustes, ordenes_paneles, aplicar_titulo,
+)
 
 try:
     import comtypes
@@ -24,11 +30,11 @@ except Exception:
 # ============================================================
 
 APP_NAME = "Glass Interpreter"
-VERSION = "2.5"
+VERSION = "2.6"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE_DIR, "config_glass_interpreter.json")
 
-URL_TRADUCCION = "http://127.0.0.1:5000/translate"
+URL_TRADUCCION = f"http://{lt.HOST}:{lt.PORT}/translate"
+HTTP_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 INTERVALO_LECTURA = 0.08
 REINTENTO_SIN_TEXTO = 7.0
 LIMITE_CARACTERES = 4500
@@ -36,32 +42,22 @@ MAX_PROFUNDIDAD_UIA = 12
 MAX_CONTROLES_UIA = 250
 TIMEOUT_TRADUCCION = 5
 
-COLOR_FONDO = "#000000"
+COLOR_FONDO = VENTANA
 COLOR_TEXTO = "#FFFFFF"
-COLOR_HEADER = "#111111"
-COLOR_HEADER_TEXTO = "#AAAAAA"
+COLOR_HEADER = VENTANA
+COLOR_HEADER_TEXTO = TINTA_BOTON
+COLOR_SELECCION_FONDO = "#dcdc00"   # fondo del texto seleccionado
+COLOR_SELECCION_TEXTO = "#000000"   # color del texto seleccionado
 FUENTE = "Segoe UI"
 FONT_MIN = 6
 FONT_MAX = 40
 MIN_ANCHO = 400
-MIN_ALTO = 144
+MIN_ALTO = 154
 BORDE = 6
 
 # ============================================================
 # ▼▼▼  CONFIGURACIÓN DEL TOOLTIP DE TIMESTAMP  ▼▼▼
 # ============================================================
-TIMESTAMP_MOSTRAR = True            # False desactiva el tooltip
-TIMESTAMP_COLOR = "#88CCFF"         # Color del texto del tooltip
-TIMESTAMP_FONDO = "#1A1A1A"         # Fondo del tooltip
-TIMESTAMP_BORDE = "#3A3A3A"         # Color del borde
-TIMESTAMP_FUENTE = "Consolas"       # Fuente monoespaciada
-TIMESTAMP_FORMATO = "%I:%M:%S %p"  # Formato de 12 horas
-TIMESTAMP_TAMANO = 9                # Tamaño de fuente del tooltip (px)
-TIMESTAMP_OFFSET_X = 16             # Desplazamiento horizontal desde el cursor
-TIMESTAMP_OFFSET_Y = 20             # Desplazamiento vertical desde el cursor
-TIMESTAMP_PADDING_X = 8             # Padding horizontal del tooltip
-TIMESTAMP_PADDING_Y = 3             # Padding vertical del tooltip
-
 INTERVALO_TIMESTAMP = 30            # Segundos entre marcas visibles
 PAUSA_SELLADO = 1.8                 # Silencio para cerrar un bloque interno
 MAX_PALABRAS_BLOQUE = 45            # Fuerza cierre si el bloque crece demasiado
@@ -70,15 +66,6 @@ MIN_CARACTERES_BLOQUE = 25          # No sella bloques más cortos (excepto por 
 # ============================================================
 # ▲▲▲  FIN DE CONFIGURACIÓN  ▲▲▲
 # ============================================================
-
-DEFAULTS = {"x": 100, "y": 100, "width": 1280, "height": 320, "font_size": 13}
-
-CANALES = [
-    ("en_es", "1. EN → ES (Traducción)"),
-    ("en_original", "2. EN Original (Windows)"),
-    ("es_original", "3. ES Original (Chrome)"),
-    ("es_en", "4. ES → EN (Traducción)"),
-]
 
 PISTAS_WLC = (
     "live captions", "live caption", "captions", "caption",
@@ -112,6 +99,7 @@ MENSAJES_ESTADO = (
 )
 
 cola_ui = queue.Queue()
+correcciones = {}  # (canal, inicio) -> (texto capturado, texto corregido)
 detener = threading.Event()
 estado_lock = threading.Lock()
 
@@ -119,34 +107,6 @@ estado = {
     "en_original": {"bloques": [], "texto_actual": "", "ultimo_cambio": 0.0},
     "es_original": {"bloques": [], "texto_actual": "", "ultimo_cambio": 0.0},
 }
-
-
-def cargar_config():
-    cfg = dict(DEFAULTS)
-    try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                datos = json.load(f)
-            if isinstance(datos, dict):
-                cfg.update(datos)
-    except Exception:
-        pass
-    try:
-        cfg["width"] = max(MIN_ANCHO, int(cfg["width"]))
-        cfg["height"] = max(MIN_ALTO, int(cfg["height"]))
-        cfg["font_size"] = max(FONT_MIN, min(FONT_MAX, int(cfg["font_size"])))
-        cfg["x"], cfg["y"] = int(cfg["x"]), int(cfg["y"])
-    except Exception:
-        cfg = dict(DEFAULTS)
-    return cfg
-
-
-def guardar_config(cfg):
-    try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
 
 
 def normalizar(texto):
@@ -241,6 +201,7 @@ def actualizar_bloques(bloques, texto_nuevo, ahora):
             if resto > 0:
                 conservado.append({
                     "t": b["t"],
+                    "t_inicio": b.get("t_inicio", b["t"]),
                     "texto": b["texto"][:resto],
                     "sellado": b["sellado"],
                 })
@@ -252,7 +213,9 @@ def actualizar_bloques(bloques, texto_nuevo, ahora):
             conservado[-1]["texto"] += parte_nueva
             conservado[-1]["t"] = ahora
         else:
-            conservado.append({"t": ahora, "texto": parte_nueva, "sellado": False})
+            conservado.append({
+                "t": ahora, "t_inicio": ahora, "texto": parte_nueva, "sellado": False,
+            })
     elif not conservado:
         return conservado
 
@@ -312,12 +275,6 @@ def grupo_temporal(t):
     return int(t // INTERVALO_TIMESTAMP) if INTERVALO_TIMESTAMP > 0 else 0
 
 
-def cabecera_grupo(t):
-    hora = time.strftime(TIMESTAMP_FORMATO, time.localtime(t))
-    hora = hora.replace("AM", "a. m.").replace("PM", "p. m.")
-    return hora
-
-
 def agrupar_por_minuto(bloques):
     grupos = []
     for indice, b in enumerate(bloques):
@@ -338,11 +295,35 @@ def agrupar_por_minuto(bloques):
                 })
         grupos.append({
             "grupo": indice,
-            "t_inicio": b["t"],
+            "t_inicio": b.get("t_inicio", b["t"]),
             "texto": texto,
             "sellado": b["sellado"],
             "marcas": marcas,
         })
+    return grupos
+
+
+def texto_corregido(original, correccion):
+    if correccion is None:
+        return original
+    base, corregido = correccion
+    if original.startswith(base) and len(original) > len(base):
+        sufijo = original[len(base):]
+        return corregido + sufijo
+    return corregido
+
+
+def grupos_para_traducir(canal):
+    with estado_lock:
+        bloques = [dict(b) for b in estado[canal]["bloques"]]
+        cambios = {inicio: correcciones.get((canal, inicio))
+                   for inicio in (b.get("t_inicio", b["t"]) for b in bloques)}
+    grupos = agrupar_por_minuto(bloques)
+    for grupo in grupos:
+        correccion = cambios[grupo["t_inicio"]]
+        if correccion is not None:
+            grupo["texto"] = texto_corregido(grupo["texto"], correccion)
+            grupo["marcas"] = []
     return grupos
 
 
@@ -496,25 +477,28 @@ def hilo_transcripcion(clave, tipo):
 
 
 def traducir(texto, origen, destino):
-    # Aplicar la limpieza continua justo antes de la llamada HTTP
     texto_limpio = limpiar_para_traduccion(texto)
     if not texto_limpio:
         return ""
 
-    payload = json.dumps({
+    datos_json = {
         "q": texto_limpio,
         "source": origen,
         "target": destino,
         "format": "text",
-    }).encode("utf-8")
+    }
+    payload = json.dumps(datos_json, ensure_ascii=False).encode("utf-8")
     
     req = urllib.request.Request(
         URL_TRADUCCION,
         data=payload,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json"
+        },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=TIMEOUT_TRADUCCION) as respuesta:
+    with HTTP_LOCAL.open(req, timeout=TIMEOUT_TRADUCCION) as respuesta:
         datos = json.loads(respuesta.read().decode("utf-8", errors="replace"))
         
     traduccion = datos.get("translatedText", "")
@@ -526,15 +510,14 @@ def traducir(texto, origen, destino):
 def hilo_traductor(origen_clave, destino_clave, idioma_origen, idioma_destino):
     cache_grupos = {}
     ultima_firma = None
+    reintentar_en = None
 
     while not detener.is_set():
         ahora_mono = time.monotonic()
         sellar_por_pausa(origen_clave, ahora_mono)
 
-        with estado_lock:
-            bloques = [dict(b) for b in estado.get(origen_clave, {}).get("bloques", [])]
-
-        if not bloques:
+        grupos = grupos_para_traducir(origen_clave)
+        if not grupos:
             if ultima_firma is not None:
                 ultima_firma = None
                 cache_grupos.clear()
@@ -542,53 +525,52 @@ def hilo_traductor(origen_clave, destino_clave, idioma_origen, idioma_destino):
             time.sleep(0.12)
             continue
 
-        grupos = agrupar_por_minuto(bloques)
-        if not grupos:
-            time.sleep(0.1)
-            continue
-
         firma = tuple((g["grupo"], g["t_inicio"], g["texto"], g["sellado"], tuple((m["start"], m["end"], m["t"]) for m in g.get("marcas", []))) for g in grupos)
-        if firma == ultima_firma:
+        fallo_anterior = reintentar_en is not None
+        if fallo_anterior and ahora_mono < reintentar_en:
+            detener.wait(min(0.2, reintentar_en - ahora_mono))
+            continue
+        if firma == ultima_firma and not fallo_anterior:
             time.sleep(0.08)
             continue
 
+        error = None
         salida = []
         for g in grupos:
-            idx = g["grupo"]
-            entrada = cache_grupos.get(idx)
+            inicio = g["t_inicio"]
+            entrada = cache_grupos.get(inicio)
 
             if entrada is None or entrada["texto_origen"] != g["texto"]:
                 if not g["sellado"]:
                     instante = time.monotonic()
+                    actual = g
                     while not detener.is_set() and time.monotonic() - instante < 0.4:
                         time.sleep(0.04)
-                        with estado_lock:
-                            actuales = estado.get(origen_clave, {}).get("bloques", [])
-                        actuales_grupo = agrupar_por_minuto(actuales)
-                        nuevo = ""
-                        for ag in actuales_grupo:
-                            if ag["grupo"] == idx:
-                                nuevo = ag["texto"]
-                                g["marcas"] = ag.get("marcas", [])
-                                g["t_inicio"] = ag["t_inicio"]
-                                break
-                        if nuevo != g["texto"]:
-                            g["texto"] = nuevo
+                        actual = next(
+                            (ag for ag in grupos_para_traducir(origen_clave)
+                             if ag["t_inicio"] == inicio), None
+                        )
+                        if actual is None:
+                            break
+                        if actual["texto"] != g["texto"]:
+                            g = actual
                             instante = time.monotonic()
+                    if actual is None:
+                        continue
 
+                if error is not None:
+                    continue
                 try:
                     trad = traducir(g["texto"], idioma_origen, idioma_destino)
-                    cola_ui.put((destino_clave + "_estado", "OK"))
-                except (urllib.error.URLError, TimeoutError) as e:
-                    msg_error = f"LibreTranslate no responde ({type(e).__name__})"
-                    cola_ui.put((destino_clave + "_estado", msg_error))
-                    trad = f"[ERROR TRADUCCIÓN: {msg_error}]"
-                except Exception as e:
-                    msg_error = f"Error: {e}"
-                    cola_ui.put((destino_clave + "_estado", msg_error))
-                    trad = f"[ERROR TRADUCCIÓN: {msg_error}]"
-
-                cache_grupos[idx] = {"texto_origen": g["texto"], "traduccion": trad}
+                except (urllib.error.URLError, TimeoutError):
+                    iniciado = False if detener.is_set() else lt.iniciar()
+                    error = ("Esperando a LibreTranslate…" if iniciado
+                             else "No se pudo iniciar LibreTranslate. Reintentando…")
+                    continue
+                except Exception as exc:
+                    error = f"Error de LibreTranslate: {exc}"
+                    continue
+                cache_grupos[inicio] = {"texto_origen": g["texto"], "traduccion": trad}
             else:
                 trad = entrada["traduccion"]
 
@@ -610,93 +592,34 @@ def hilo_traductor(origen_clave, destino_clave, idioma_origen, idioma_destino):
             salida.append({
                 "t": g["t_inicio"],
                 "texto": trad,
-                "grupo": idx,
+                "grupo": g["grupo"],
+                "texto_origen": g["texto"],
                 "sellado": g["sellado"],
                 "marcas": marcas_traducidas,
             })
 
-        cache_grupos = {k: v for k, v in cache_grupos.items() if any(g["grupo"] == k for g in grupos)}
+        vigentes = {grupo["t_inicio"] for grupo in grupos}
+        cache_grupos = {k: v for k, v in cache_grupos.items() if k in vigentes}
         ultima_firma = firma
+        reintentar_en = time.monotonic() + 2 if error else None
+        cola_ui.put((destino_clave + "_estado", error or "OK"))
         cola_ui.put((destino_clave, salida))
         time.sleep(0.1)
 
 
-class TooltipTimestamp:
-    def __init__(self, maestro):
-        self.maestro = maestro
-        self.ventana = None
-        self.etiqueta = None
-        self.texto_actual = ""
-
-    def _crear(self):
-        if self.ventana is not None:
-            return
-        self.ventana = tk.Toplevel(self.maestro)
-        self.ventana.overrideredirect(True)
-        try:
-            self.ventana.attributes("-topmost", True)
-        except Exception:
-            pass
-        self.ventana.configure(bg=TIMESTAMP_BORDE)
-
-        marco = tk.Frame(self.ventana, bg=TIMESTAMP_FONDO, bd=0)
-        marco.pack(padx=1, pady=1)
-        self.etiqueta = tk.Label(
-            marco,
-            text="",
-            bg=TIMESTAMP_FONDO,
-            fg=TIMESTAMP_COLOR,
-            font=(TIMESTAMP_FUENTE, TIMESTAMP_TAMANO),
-            padx=TIMESTAMP_PADDING_X,
-            pady=TIMESTAMP_PADDING_Y,
-        )
-        self.etiqueta.pack()
-
-    def mostrar(self, hora, x_root, y_root):
-        if not TIMESTAMP_MOSTRAR or not hora:
-            self.ocultar()
-            return
-        self._crear()
-        if hora != self.texto_actual:
-            self.etiqueta.configure(text=hora)
-            self.texto_actual = hora
-        self.ventana.geometry(
-            f"+{x_root + TIMESTAMP_OFFSET_X}+{y_root + TIMESTAMP_OFFSET_Y}"
-        )
-        try:
-            self.ventana.deiconify()
-            self.ventana.lift()
-        except Exception:
-            pass
-
-    def ocultar(self):
-        if self.ventana is not None:
-            try:
-                self.ventana.withdraw()
-            except Exception:
-                pass
-            self.texto_actual = ""
-
-    def destruir(self):
-        if self.ventana is not None:
-            try:
-                self.ventana.destroy()
-            except Exception:
-                pass
-            self.ventana = None
-            self.etiqueta = None
-
-
 class CuadroTexto(tk.Frame):
-    def __init__(self, master, clave, titulo, font_size, on_escape):
+    def __init__(self, master, clave, titulo, font_size, on_escape, on_editar):
         super().__init__(master, bg=COLOR_FONDO, bd=0, highlightthickness=0)
         self.clave = clave
         self.titulo_base = titulo
         self._on_escape = on_escape
-        self._font_size = font_size
+        self._on_editar = on_editar
+        self._primer_clic = None
+        self._segundo_clic = None
+        self._intervalo_doble_clic = ctypes.windll.user32.GetDoubleClickTime()
 
-        self._grupos_actuales = []
         self._rangos_grupos = []
+        self._rangos_edicion = []
 
         self._tooltip = TooltipTimestamp(self.winfo_toplevel())
 
@@ -718,8 +641,10 @@ class CuadroTexto(tk.Frame):
         )
         self.texto = tk.Text(
             cuerpo, wrap="word", bg=COLOR_FONDO, fg=COLOR_TEXTO,
-            insertbackground=COLOR_TEXTO, selectbackground="#dcdc00",
-            selectforeground="#000000", relief="flat", bd=0,
+            insertbackground=COLOR_TEXTO,
+            selectbackground=COLOR_SELECCION_FONDO,
+            selectforeground=COLOR_SELECCION_TEXTO,
+            relief="flat", bd=0,
             highlightthickness=0, padx=8, pady=6,
             font=(FUENTE, font_size), undo=False, cursor="xterm",
             yscrollcommand=self._on_scroll,
@@ -734,6 +659,8 @@ class CuadroTexto(tk.Frame):
         self.texto.bind("<Escape>", self._escape)
         self.texto.bind("<Button-1>", self._clic_copiar_y_marcar, add="+")
         self.texto.bind("<Button-3>", self._copiar_con_clic_derecho)
+        self.texto.bind("<B1-Motion>", self._medir_movimiento, add="+")
+        self.texto.bind("<ButtonRelease-1>", self._soltar_clic, add="+")
         for tecla in ("Up", "Down", "Prior", "Next", "Home"):
             self.texto.bind(f"<KeyPress-{tecla}>", self._marcar_manual, add="+")
         self.texto.bind("<KeyPress-End>", self._ir_al_final, add="+")
@@ -742,32 +669,18 @@ class CuadroTexto(tk.Frame):
         self.texto.bind("<Leave>", self._al_salir_raton, add="+")
 
         self._auto_scroll = True
+        self._distancia_sticky = 24
+        self._volver = tk.Button(
+            cuerpo, text="Volver al final", command=self._ir_al_final,
+            bg=BOTON, fg=TINTA_BOTON, activebackground=BOTON_ACTIVO,
+            activeforeground=TINTA_BOTON, relief="flat", padx=6, takefocus=False,
+        )
         self._ultima_firma = None
         self.texto.bind("<Configure>", self._al_redimensionar_texto, add="+")
 
-    def _grupo_bajo_cursor(self, x, y):
-        try:
-            indice = self.texto.index(f"@{x},{y}")
-        except tk.TclError:
-            return None
-        for i, r in enumerate(self._rangos_grupos):
-            try:
-                if (self.texto.compare(r["start"], "<=", indice)
-                        and self.texto.compare(indice, "<", r["end"])):
-                    return i
-            except tk.TclError:
-                continue
-        return None
-
     def _al_mover_raton(self, event):
-        if not TIMESTAMP_MOSTRAR:
-            return
-        idx = self._grupo_bajo_cursor(event.x, event.y)
-        if idx is None:
-            self._tooltip.ocultar()
-            return
-        hora = cabecera_grupo(self._rangos_grupos[idx]["t"])
-        self._tooltip.mostrar(hora, event.x_root, event.y_root)
+        grupo = bloque_bajo_raton(event, self._rangos_grupos)
+        self._tooltip.seguir(event, grupo["t"] if grupo else None)
 
     def _al_salir_raton(self, event=None):
         self._tooltip.ocultar()
@@ -781,6 +694,45 @@ class CuadroTexto(tk.Frame):
         except tk.TclError:
             pass
         self._marcar_manual(event)
+        grupo = self._entrada_al_pulsar(event)
+        previo = self._primer_clic
+        if (not event.state & 0x000C and previo is not None
+                and (event.time - previo[2]) % (2 ** 32) <= self._intervalo_doble_clic
+                and self._dentro_de_tolerancia(event, previo)):
+            self._segundo_clic = previo
+            return "break"
+        self._segundo_clic = None
+        self._primer_clic = (
+            (event.x_root, event.y_root, event.time, (grupo["canal"], grupo["t"]))
+            if grupo is not None and not event.state & 0x000C else None
+        )
+
+    @staticmethod
+    def _dentro_de_tolerancia(event, origen):
+        return (event.x_root - origen[0]) ** 2 + (event.y_root - origen[1]) ** 2 <= 25
+
+    def _entrada_al_pulsar(self, event):
+        return bloque_bajo_raton(event, self._rangos_edicion)
+
+    def _medir_movimiento(self, event):
+        clic = self._primer_clic
+        if clic is not None and not self._dentro_de_tolerancia(event, clic):
+            self._primer_clic = self._segundo_clic = None
+
+    def _soltar_clic(self, event):
+        self._medir_movimiento(event)
+        candidato = self._segundo_clic
+        self._segundo_clic = None
+        if candidato is None:
+            return
+        self._primer_clic = None
+        clave = candidato[3]
+        for _, _, grupo in self._rangos_edicion:
+            if (grupo["canal"], grupo["t"]) == clave:
+                self._tooltip.ocultar()
+                self.texto.tag_remove("sel", "1.0", "end")
+                self._on_editar(grupo)
+                return "break"
 
     def _copiar_con_clic_derecho(self, event):
         try:
@@ -815,10 +767,22 @@ class CuadroTexto(tk.Frame):
         return "break"
 
     def _actualizar_auto_scroll(self):
-        try:
-            self._auto_scroll = self.texto.yview()[1] >= 0.995
-        except Exception:
-            self._auto_scroll = True
+        if self.texto.yview()[1] >= 1:
+            restante = 0
+        else:
+            altura = self.texto.tk.call(
+                self.texto._w, "count", "-update", "-ypixels", "1.0", "end"
+            )
+            restante = (1 - self.texto.yview()[1]) * int(altura)
+        self._auto_scroll = restante <= self._distancia_sticky + 0.01
+        self._mostrar_boton_final()
+
+    def _mostrar_boton_final(self):
+        if self._auto_scroll:
+            self._volver.place_forget()
+        else:
+            self._volver.place(relx=1, rely=1, x=-12, y=-5, anchor="se")
+
 
     def _marcar_manual(self, event=None):
         self.after_idle(self._actualizar_auto_scroll)
@@ -826,6 +790,7 @@ class CuadroTexto(tk.Frame):
     def _ir_al_final(self, event=None):
         self._auto_scroll = True
         self.texto.see("end")
+        self._mostrar_boton_final()
         self.after_idle(self._seguir_final_si_corresponde)
         return "break"
 
@@ -833,7 +798,7 @@ class CuadroTexto(tk.Frame):
         ctrl = bool(event.state & 0x0004)
         permitidas = {
             "Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next",
-            "Shift_L", "Shift_R", "Control_L", "Control_R", "Escape",
+            "Shift_L", "Shift_R", "Control_L", "Control_R", "Escape", "F1", "F2", "F3",
         }
         if ctrl and event.keysym.lower() in ("c", "a"):
             return None
@@ -842,61 +807,32 @@ class CuadroTexto(tk.Frame):
         return "break"
 
     def _al_redimensionar_texto(self, event=None):
-        def terminar_redimensionamiento():
-            if self._auto_scroll:
-                self.texto.see("end")
-            self._recalcular_rangos()
-        self.after_idle(terminar_redimensionamiento)
+        self.after_idle(self._seguir_final_si_corresponde)
 
-    def _recalcular_rangos(self):
-        self._rangos_grupos = []
-        if not self._grupos_actuales:
-            return
+    def _separador(self, grupo):
+        return "\n\n" if grupo.get("nuevo_bloque") else "\n"
 
-        grupos_visibles = [
-            g for g in self._grupos_actuales if g["texto"].strip()
-        ]
+    @staticmethod
+    def _prefijo(grupo):
+        if grupo.get("traduccion"):
+            destino = "ES" if grupo["idioma"] == "en" else "EN"
+            return "" if grupo.get("parcial") else f"    {destino}: "
+        return ""
 
-        desplazamiento = 0
-        for i, g in enumerate(grupos_visibles):
-            texto = g["texto"].strip()
-            if not texto:
-                continue
-
-            marcas = g.get("marcas") or []
-            if marcas:
-                for marca in marcas:
-                    inicio = self.texto.index(
-                        f"1.0 + {desplazamiento + marca['start']} chars"
-                    )
-                    fin = self.texto.index(
-                        f"1.0 + {desplazamiento + marca['end']} chars"
-                    )
-                    self._rangos_grupos.append({
-                        "t": marca.get("t", g["t"]),
-                        "start": inicio,
-                        "end": fin,
-                    })
-            else:
-                inicio = self.texto.index(f"1.0 + {desplazamiento} chars")
-                fin = self.texto.index(
-                    f"1.0 + {desplazamiento + len(texto)} chars"
-                )
-                self._rangos_grupos.append({
-                    "t": g.get("t", g.get("t_inicio", time.time())),
-                    "start": inicio,
-                    "end": fin,
-                })
-
-            desplazamiento += len(texto)
-            if i < len(grupos_visibles) - 1:
-                desplazamiento += 1
+    def _linea(self, grupo):
+        return self._prefijo(grupo) + grupo["texto"].strip()
 
     def _renderizar(self, grupos):
         firma = tuple(
             (
                 g.get("t", g.get("t_inicio")),
                 g["texto"],
+                g.get("traduccion"),
+                g.get("nuevo_bloque"),
+                g.get("canal"),
+                g.get("texto_capturado"),
+                g.get("grupo"),
+                g.get("parcial"),
                 tuple(
                     (m.get("start"), m.get("end"), m.get("t"))
                     for m in g.get("marcas", [])
@@ -907,10 +843,12 @@ class CuadroTexto(tk.Frame):
         if firma == self._ultima_firma:
             return
         self._ultima_firma = firma
-        self._grupos_actuales = grupos
+        self._tooltip.ocultar()
 
-        texto_nuevo = " ".join(
-            g["texto"].strip() for g in grupos if g["texto"].strip()
+        visibles = [g for g in grupos if g["texto"].strip()]
+        texto_nuevo = "".join(
+            (self._separador(g) if i else "") + self._linea(g)
+            for i, g in enumerate(visibles)
         )
 
         texto_anterior = self.texto.get("1.0", "end-1c")
@@ -949,6 +887,32 @@ class CuadroTexto(tk.Frame):
                 self.texto.insert(indice_cambio, texto_nuevo[prefijo:])
             self.texto.configure(state="disabled")
 
+            for etiqueta in self.texto.tag_names():
+                if etiqueta != "sel":
+                    self.texto.tag_remove(etiqueta, "1.0", "end")
+            self._rangos_edicion = []
+            self._rangos_grupos = []
+            offset = 0
+            for i, grupo in enumerate(visibles):
+                if i:
+                    offset += len(self._separador(grupo))
+                fin = offset + len(self._linea(grupo))
+                indices = tuple(self.texto.index(f"1.0 + {pos} chars") for pos in (offset, fin))
+                self._rangos_grupos.append((*indices, grupo))
+                traducido = grupo.get("traduccion", False)
+                idioma = grupo.get("idioma", "en")
+                tono = etiqueta_tono(idioma, traducido, grupo.get("grupo", 0))
+                self.texto.tag_add(tono, *indices)
+                if traducido:
+                    self.texto.tag_add("traduccion", *indices)
+                    if i and not grupo.get("nuevo_bloque"):
+                        self.texto.tag_add("separacion", *indices)
+                    if grupo.get("parcial"):
+                        self.texto.tag_add("parcial", *indices)
+                elif grupo.get("canal"):
+                    self._rangos_edicion.append((*indices, grupo))
+                offset = fin
+
             if seleccion:
                 try:
                     inicio_sel = f"1.0 + {seleccion[0]} chars"
@@ -964,32 +928,22 @@ class CuadroTexto(tk.Frame):
         finally:
             self._renderizando = False
 
-        self.after_idle(self._recalcular_rangos)
-
     def _seguir_final_si_corresponde(self):
         if self._auto_scroll:
-            self.texto.see("end")
+            self.texto.yview_moveto(1)
 
-    def establecer_originales(self, bloques):
-        grupos = agrupar_por_minuto(bloques)
-        vista = [
-            {"t": g["t_inicio"], "texto": g["texto"], "marcas": g.get("marcas", [])}
-            for g in grupos
-        ]
-        self._renderizar(vista)
+    def cambiar_apariencia(self, ajustes):
+        fondo = ajustes["fondo"]
+        self._distancia_sticky = ajustes["sticky"]
+        aplicar_estilo(self.texto, ajustes)
+        self.configure(bg=fondo)
+        self.texto.master.configure(bg=fondo)
+        self.scrollbar.configure(troughcolor=fondo)
+        aplicar_titulo(self.header, self.texto.master, self.clave, ajustes)
+        self.after_idle(self._seguir_final_si_corresponde)
+        if not self._auto_scroll and self.winfo_ismapped():
+            self.after_idle(self._actualizar_auto_scroll)
 
-    def establecer_traduccion(self, grupos_trad):
-        vista = [
-            {"t": g["t"], "texto": g["texto"], "marcas": g.get("marcas", [])}
-            for g in grupos_trad
-        ]
-        self._renderizar(vista)
-
-    def cambiar_fuente(self, size):
-        self._font_size = size
-        self.texto.configure(font=(FUENTE, size))
-        self.header.configure(font=(FUENTE, max(6, size - 6), "bold"))
-        self.after(20, self._recalcular_rangos)
 
     def mostrar_estado(self, estado_texto):
         sufijo = f"  —  {estado_texto}" if estado_texto else ""
@@ -998,12 +952,17 @@ class CuadroTexto(tk.Frame):
 
 class GlassInterpreterApp:
     def __init__(self):
-        self.cfg = cargar_config()
-        self.font_size = self.cfg["font_size"]
-        orden_guardado = self.cfg.get("order", [clave for clave, _ in CANALES])
-        claves_validas = [clave for clave, _ in CANALES]
-        self.orden = [clave for clave in orden_guardado if clave in claves_validas]
-        self.orden += [clave for clave in claves_validas if clave not in self.orden]
+        migrar_ajustes()
+        self.cfg = leer_ventana()
+        self.apariencia = leer_apariencia()
+        self._modo_archivo = self.cfg["view_mode"]
+        self._apariencia_archivo = self.apariencia
+        self.font_size = self.apariencia["tamano"]
+        self._grupos = {}
+        self._estados = {}
+        self._editor = None
+        self._ordenes = ordenes_paneles(self.cfg)
+        self.modo = self.cfg["view_mode"]
         self.arrastre = None
         self.arrastre_cuadro = None
         self._desfase_arrastre = (0, 0)
@@ -1021,7 +980,7 @@ class GlassInterpreterApp:
         self.root.title(APP_NAME)
         self.root.configure(bg=COLOR_FONDO)
         self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
+        self.root.attributes("-topmost", self.apariencia["siempre_encima"])
         self.root.minsize(MIN_ANCHO, MIN_ALTO)
         self.root.geometry(f"{self.w}x{self.h}+{self.x}+{self.y}")
 
@@ -1043,7 +1002,8 @@ class GlassInterpreterApp:
         threading.Thread(target=hilo_traductor,
                          args=("es_original", "es_en", "es", "en"),
                          daemon=True, name="Translate-ES-EN").start()
-        self.root.after(30, self._procesar_cola)
+        self._cola_pendiente = self.root.after(30, self._procesar_cola)
+        self._apariencia_pendiente = self.root.after(120, self._vigilar_apariencia)
 
     def _crear_interfaz(self):
         self.contenedor = tk.Frame(
@@ -1051,18 +1011,17 @@ class GlassInterpreterApp:
         )
         self.contenedor.pack(fill="both", expand=True)
 
-        self.cuadros = {}
-        titulos = dict(CANALES)
-
-        for clave in self.orden:
+        self._todos_cuadros = {}
+        for clave, titulo in TITULOS_PANELES.items():
             cuadro = CuadroTexto(
                 self.contenedor,
                 clave,
-                titulos[clave],
+                titulo,
                 self.font_size,
                 self.cerrar,
+                self._abrir_editor,
             )
-            self.cuadros[clave] = cuadro
+            self._todos_cuadros[clave] = cuadro
 
             for widget in self._widgets_del_cuadro(cuadro):
                 widget.bind(
@@ -1074,8 +1033,45 @@ class GlassInterpreterApp:
                 widget.bind("<ButtonRelease-1>", self._fin_reordenar, add="+")
 
         self.contenedor.bind("<Configure>", self._al_cambiar_tamano_contenedor, add="+")
+        self._aplicar_apariencia()
+        self._cambiar_vista(self.modo)
+
+    def _cambiar_vista(self, modo):
+        self.arrastre_cuadro = None
+        for cuadro in self._todos_cuadros.values():
+            cuadro._tooltip.ocultar()
+            cuadro.place_forget()
+        self.modo = modo
+        self.orden = self._ordenes[modo]
+        self.cuadros = {clave: self._todos_cuadros[clave] for clave in self.orden}
+        self._mostrar_capturas()
         self._acomodar_cuadros(forzar=True)
-        self.root.after_idle(lambda: self._acomodar_cuadros(forzar=True))
+        self.root.after_idle(self._acomodar_cuadros)
+        return "break"
+
+    def _aplicar_apariencia(self):
+        encima = self.apariencia["siempre_encima"]
+        self.root.attributes("-topmost", encima)
+        if self._editor is not None:
+            self._editor.attributes("-topmost", encima)
+        self.root.configure(bg=VENTANA)
+        self.contenedor.configure(bg=VENTANA)
+        for cuadro in self._todos_cuadros.values():
+            cuadro.cambiar_apariencia(self.apariencia)
+
+    def _vigilar_apariencia(self):
+        ajustes = leer_apariencia()
+        modo = leer_ventana()["view_mode"]
+        if modo != self._modo_archivo:
+            self._modo_archivo = modo
+            if modo != self.modo:
+                self._cambiar_vista(modo)
+        if ajustes != self._apariencia_archivo:
+            self._apariencia_archivo = ajustes
+            self.apariencia = ajustes
+            self.font_size = ajustes["tamano"]
+            self._aplicar_apariencia()
+        self._apariencia_pendiente = self.root.after(120, self._vigilar_apariencia)
 
     def _widgets_del_cuadro(self, widget):
         widgets = [widget]
@@ -1108,16 +1104,16 @@ class GlassInterpreterApp:
     def _calcular_posiciones(self):
         ancho = max(1, self.contenedor.winfo_width())
         alto = max(1, self.contenedor.winfo_height())
-        orientacion = "horizontal" if ancho >= alto else "vertical"
+        orientacion = "horizontal" if self.modo == 2 or ancho >= alto else "vertical"
         posiciones = {}
         if orientacion == "horizontal":
-            celda = ancho / 4
+            celda = ancho / len(self.orden)
             for indice, clave in enumerate(self.orden):
                 x0 = round(indice * celda)
                 x1 = round((indice + 1) * celda)
                 posiciones[clave] = (x0 + 1, 1, max(1, x1 - x0 - 2), max(1, alto - 2))
         else:
-            celda = alto / 4
+            celda = alto / len(self.orden)
             for indice, clave in enumerate(self.orden):
                 y0 = round(indice * celda)
                 y1 = round((indice + 1) * celda)
@@ -1146,8 +1142,12 @@ class GlassInterpreterApp:
                 cuadro.place_configure(x=x, y=y, width=w, height=h)
 
     def _inicio_reordenar(self, event, clave):
+        self.root.focus_set()
+        cuadro = self._todos_cuadros[clave]
+        cuadro._primer_clic = cuadro._segundo_clic = None
+        if len(self.orden) < 2:
+            return "break"
         self.arrastre_cuadro = clave
-        cuadro = self.cuadros[clave]
         self._desfase_arrastre = (
             event.x_root - cuadro.winfo_rootx(),
             event.y_root - cuadro.winfo_rooty(),
@@ -1156,7 +1156,6 @@ class GlassInterpreterApp:
             max(1, cuadro.winfo_width()),
             max(1, cuadro.winfo_height()),
         )
-        self._ultimo_objetivo_reorden = None
 
         if self._animacion_reorden is not None:
             try:
@@ -1183,68 +1182,20 @@ class GlassInterpreterApp:
         offset_x, offset_y = self._desfase_arrastre
         x = event.x_root - self.contenedor.winfo_rootx() - offset_x
         y = event.y_root - self.contenedor.winfo_rooty() - offset_y
-        max_x = max(0, self.contenedor.winfo_width() - ancho)
-        max_y = max(0, self.contenedor.winfo_height() - alto)
-        x = max(-ancho + 30, min(max_x, x))
-        y = max(-alto + 30, min(max_y, y))
-
+        x = max(0, min(max(0, self.contenedor.winfo_width() - ancho), x))
+        y = max(0, min(max(0, self.contenedor.winfo_height() - alto), y))
         cuadro_origen.place_configure(x=round(x), y=round(y), width=ancho, height=alto)
         cuadro_origen.lift()
 
-        origen_x0 = self.contenedor.winfo_rootx() + x
-        origen_y0 = self.contenedor.winfo_rooty() + y
-        origen_x1 = origen_x0 + ancho
-        origen_y1 = origen_y0 + alto
-        objetivo = None
-        mayor_solapamiento = 0
-
-        for clave, cuadro in self.cuadros.items():
-            if clave == clave_origen:
-                continue
-            destino_x0 = cuadro.winfo_rootx()
-            destino_y0 = cuadro.winfo_rooty()
-            destino_x1 = destino_x0 + cuadro.winfo_width()
-            destino_y1 = destino_y0 + cuadro.winfo_height()
-            ancho_solapado = max(0, min(origen_x1, destino_x1) - max(origen_x0, destino_x0))
-            alto_solapado = max(0, min(origen_y1, destino_y1) - max(origen_y0, destino_y0))
-            area_solapada = ancho_solapado * alto_solapado
-            if area_solapada > mayor_solapamiento:
-                mayor_solapamiento = area_solapada
-                objetivo = clave
-
-        if objetivo is None:
-            menor_distancia = None
-            for clave, cuadro in self.cuadros.items():
-                if clave == clave_origen:
-                    continue
-                cx = cuadro.winfo_rootx() + cuadro.winfo_width() / 2
-                cy = cuadro.winfo_rooty() + cuadro.winfo_height() / 2
-                distancia = (event.x_root - cx) ** 2 + (event.y_root - cy) ** 2
-                if menor_distancia is None or distancia < menor_distancia:
-                    menor_distancia = distancia
-                    objetivo = clave
-
-        if objetivo is not None:
-            self._reubicar_orden(clave_origen, objetivo, event)
+        horizontal = self._orientacion == "horizontal"
+        dimension = self.contenedor.winfo_width() if horizontal else self.contenedor.winfo_height()
+        centro = x + ancho / 2 if horizontal else y + alto / 2
+        destino = min(len(self.orden) - 1, int(centro * len(self.orden) / max(1, dimension)))
+        if self.orden.index(clave_origen) != destino:
+            self.orden.remove(clave_origen)
+            self.orden.insert(destino, clave_origen)
+            self._animar_reordenamiento(excluir=clave_origen)
         return "break"
-
-    def _reubicar_orden(self, origen, destino, event):
-        cuadro_origen = self.cuadros[origen]
-        cuadro_destino = self.cuadros[destino]
-        ox = cuadro_origen.winfo_rootx() + cuadro_origen.winfo_width() / 2
-        oy = cuadro_origen.winfo_rooty() + cuadro_origen.winfo_height() / 2
-        dx = cuadro_destino.winfo_rootx() + cuadro_destino.winfo_width() / 2
-        dy = cuadro_destino.winfo_rooty() + cuadro_destino.winfo_height() / 2
-        antes = ox < dx if self._orientacion == "horizontal" else oy < dy
-        clave_objetivo = (destino, antes)
-        if self._ultimo_objetivo_reorden == clave_objetivo:
-            return
-        self._ultimo_objetivo_reorden = clave_objetivo
-        if origen in self.orden:
-            self.orden.remove(origen)
-        indice = self.orden.index(destino)
-        self.orden.insert(indice if antes else indice + 1, origen)
-        self._animar_reordenamiento(excluir=origen)
 
     def _animar_reordenamiento(self, excluir=None):
         if not self.cuadros:
@@ -1301,10 +1252,9 @@ class GlassInterpreterApp:
     def _fin_reordenar(self, event):
         if self.arrastre_cuadro:
             self.arrastre_cuadro = None
-            self._ultimo_objetivo_reorden = None
             self._tamano_arrastre = None
             self._animar_reordenamiento()
-        return "break"
+            return "break"
 
     def _crear_grips(self):
         b = BORDE
@@ -1331,10 +1281,27 @@ class GlassInterpreterApp:
     def _vincular_eventos(self):
         self.root.bind("<Alt-ButtonPress-1>", self._inicio_arrastre)
         self.root.bind("<Alt-B1-Motion>", self._hacer_arrastre)
-        for cuadro in self.cuadros.values():
+        for modo in self._ordenes:
+            self.root.bind(f"<F{modo}>", lambda e, m=modo: self._elegir_vista(m))
+        for cuadro in self._todos_cuadros.values():
             cuadro.texto.bind("<Control-MouseWheel>", self._zoom, add="+")
+            cuadro.texto.bind("<Alt-MouseWheel>", self._ajustar_interlineado, add="+")
+            cuadro.header.bind("<Button-1>", lambda e: self.root.focus_set())
         self.root.bind("<Control-MouseWheel>", self._zoom, add="+")
+        self.root.bind("<Alt-MouseWheel>", self._ajustar_interlineado, add="+")
         self.root.bind_all("<Escape>", self._escape_global, add="+")
+
+    def _elegir_vista(self, modo):
+        self._guardar_ajustes({"view_mode": modo})
+        self._modo_archivo = modo
+        return self._cambiar_vista(modo)
+
+    @staticmethod
+    def _guardar_ajustes(cambios):
+        try:
+            guardar_apariencia(cambios)
+        except OSError:
+            pass
 
     def _escape_global(self, event=None):
         self.cerrar()
@@ -1381,43 +1348,181 @@ class GlassInterpreterApp:
         nuevo = max(FONT_MIN, min(FONT_MAX, self.font_size + delta))
         if nuevo != self.font_size:
             self.font_size = nuevo
-            for cuadro in self.cuadros.values():
-                cuadro.cambiar_fuente(nuevo)
+            self.apariencia = dict(self.apariencia, tamano=nuevo)
+            self._guardar_ajustes({"tamano": nuevo})
+            self._aplicar_apariencia()
         return "break"
 
+    def _ajustar_interlineado(self, event):
+        if event.delta:
+            minimo, maximo, _ = LIMITES["interlineado"]
+            actual = self.apariencia["interlineado"]
+            paso = max(1, abs(event.delta) // 120)
+            nuevo = max(minimo, min(maximo, actual + (paso if event.delta > 0 else -paso)))
+            if nuevo != actual:
+                self.apariencia = dict(self.apariencia, interlineado=nuevo)
+                self._guardar_ajustes({"interlineado": nuevo})
+                self._aplicar_apariencia()
+        return "break"
+
+    def _abrir_editor(self, grupo):
+        if self._editor is not None:
+            self._editor.lift()
+            return
+        canal, inicio = grupo["canal"], grupo["t"]
+        editor = tk.Toplevel(self.root)
+        self._editor = editor
+        editor.title("Editar transcripción")
+        editor.withdraw()
+        editor.attributes("-topmost", self.apariencia["siempre_encima"])
+        editor.configure(bg=VENTANA, padx=12, pady=12)
+        campo = tk.Text(editor, width=52, height=5, wrap="word", relief="flat", padx=6, pady=6)
+        aplicar_estilo(campo, self.apariencia)
+        color = self.apariencia["ingles" if canal == "en_original" else "espanol"]
+        campo.configure(fg=color, insertbackground=color, undo=True)
+        campo.pack(fill="both", expand=True)
+        valor_inicial = grupo["texto"]
+        campo.insert("1.0", valor_inicial)
+        botones = tk.Frame(editor, bg=VENTANA)
+        botones.pack(fill="x", pady=(8, 0))
+        aviso = tk.Label(editor, bg=VENTANA, fg=TINTA_BOTON, anchor="w")
+        aviso.pack(fill="x")
+
+        def cerrar(guardar=False):
+            texto = " ".join(campo.get("1.0", "end-1c").split())
+            if guardar and not texto:
+                campo.bell()
+                return "break"
+            if guardar and texto != valor_inicial:
+                actual = next((g for g in self._grupos.get(canal, []) if g["t"] == inicio), None)
+                if actual is None:
+                    aviso.configure(text="Este bloque salió del historial de Glass.")
+                    return "break"
+                with estado_lock:
+                    correcciones[canal, inicio] = (grupo["texto_capturado"], texto)
+                self._mostrar_capturas()
+            self._editor = None
+            editor.destroy()
+            self.root.focus_set()
+            return "break"
+
+        for titulo, guardar in (("Guardar · Ctrl+Enter", True), ("Cancelar", False)):
+            tk.Button(
+                botones, text=titulo, command=lambda aplicar=guardar: cerrar(aplicar),
+                bg=BOTON, fg=TINTA_BOTON, activebackground=BOTON_ACTIVO,
+                activeforeground=TINTA_BOTON, relief="flat", padx=8, pady=4,
+            ).pack(side="right", padx=(6, 0))
+        editor.bind("<Control-Return>", lambda e: cerrar(True))
+        editor.bind("<Escape>", lambda e: cerrar())
+        editor.protocol("WM_DELETE_WINDOW", cerrar)
+        editor.update_idletasks()
+        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - editor.winfo_reqwidth()) // 2)
+        y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - editor.winfo_reqheight()) // 2)
+        editor.geometry(f"+{x}+{y}")
+        editor.deiconify()
+        editor.lift()
+        campo.focus_force()
+
+    def _canales_visibles(self):
+        canales = {}
+        with estado_lock:
+            cambios = dict(correcciones)
+        for idioma, destino in (("en", "en_es"), ("es", "es_en")):
+            canal = idioma + "_original"
+            originales = []
+            traducidos = {g["t"]: g for g in self._grupos.get(destino, [])}
+            for grupo in self._grupos.get(canal, []):
+                inicio = grupo["t"]
+                cambio = cambios.get((canal, inicio))
+                texto = texto_corregido(grupo["texto"], cambio)
+                originales.append(dict(
+                    grupo, canal=canal, idioma=idioma, texto=texto,
+                    texto_capturado=grupo["texto"], marcas=[] if cambio else grupo["marcas"],
+                ))
+                traduccion = traducidos.get(inicio)
+                if cambio and (traduccion is None or traduccion.get("texto_origen") != texto):
+                    traducidos[inicio] = dict(t=inicio, texto="Actualizando traducción…", parcial=True,
+                                               grupo=grupo["grupo"])
+            canales[canal] = originales
+            canales[destino] = [
+                dict(grupo, idioma=idioma, traduccion=True)
+                for _, grupo in sorted(traducidos.items())
+            ]
+        return canales
+
+    def _mostrar_capturas(self):
+        canales = self._canales_visibles()
+        for clave, cuadro in self.cuadros.items():
+            if self.modo == 3:
+                cuadro._renderizar(canales[clave])
+                cuadro.mostrar_estado(self._estados.get(clave))
+                continue
+
+            idiomas = ("en", "es") if clave == "chat" else (clave[:2],)
+            bloques = []
+            estados = []
+            for idioma in idiomas:
+                original = idioma + "_original"
+                traduccion = "en_es" if idioma == "en" else "es_en"
+                parejas = {}
+                for canal in (original, traduccion):
+                    for grupo in canales[canal]:
+                        parejas.setdefault(grupo["t"], []).append(grupo)
+                    nota = self._estados.get(canal)
+                    if nota and nota != "OK":
+                        estados.append(nota)
+                bloques.extend(parejas.items())
+            grupos = [
+                dict(grupo, nuevo_bloque=(i == 0))
+                for _, pareja in sorted(bloques, key=lambda bloque: bloque[0])
+                for i, grupo in enumerate(pareja)
+            ]
+            cuadro._renderizar(grupos)
+            cuadro.mostrar_estado(" · ".join(dict.fromkeys(estados)))
+
     def _procesar_cola(self):
+        cambios = False
         try:
             while True:
                 clave, valor = cola_ui.get_nowait()
+                cambios = True
                 if clave.endswith("_estado"):
-                    panel = clave[:-7]
-                    if panel in self.cuadros:
-                        self.cuadros[panel].mostrar_estado(valor)
-                elif clave in self.cuadros:
-                    if isinstance(valor, list):
-                        if clave in ("en_original", "es_original"):
-                            self.cuadros[clave].establecer_originales(valor)
-                        else:
-                            self.cuadros[clave].establecer_traduccion(valor)
-                    else:
-                        self.cuadros[clave].mostrar_estado(valor)
+                    self._estados[clave[:-7]] = valor
+                elif isinstance(valor, list):
+                    if clave.endswith("_original"):
+                        valor = [
+                            dict(grupo, t=grupo["t_inicio"])
+                            for grupo in agrupar_por_minuto(valor)
+                        ]
+                        vigentes = {grupo["t"] for grupo in valor}
+                        with estado_lock:
+                            for canal, inicio in list(correcciones):
+                                if canal == clave and inicio not in vigentes:
+                                    del correcciones[canal, inicio]
+                    self._grupos[clave] = valor
+                else:
+                    self._estados[clave] = valor
         except queue.Empty:
             pass
+        if cambios:
+            self._mostrar_capturas()
         if self.activo:
-            self.root.after(30, self._procesar_cola)
+            self._cola_pendiente = self.root.after(30, self._procesar_cola)
+
 
     def cerrar(self):
         if not self.activo:
             return
         self.activo = False
+        for pendiente in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.tk.call("after", "cancel", pendiente)
         detener.set()
-        self.cfg.update({
+        self._guardar_ajustes({
             "x": self.root.winfo_x(), "y": self.root.winfo_y(),
             "width": self.root.winfo_width(), "height": self.root.winfo_height(),
-            "font_size": self.font_size,
-            "order": self.orden,
+            "order": self._ordenes[3],
+            "order_two": self._ordenes[2],
         })
-        guardar_config(self.cfg)
         self.root.destroy()
         lt.detener()
 

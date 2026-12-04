@@ -1,4 +1,4 @@
-﻿
+
 # Glass Interpreter
 
 Traduce en tiempo real los subtítulos de **Windows Live Captions (inglés)** y **Chrome Live Caption (español)**, convirtiendo cada uno al idioma opuesto en una ventana propia. Incluye un timer flotante opcional.
@@ -36,11 +36,17 @@ Los modelos se guardan en tu perfil de usuario, no en esta carpeta.
 2. Abre **Glass Interpreter** desde el escritorio (o haz doble clic en `Reiniciar_Glass.vbs`).
 3. Se abrirán dos ventanas: Glass y el timer flotante.
 
+Abre `Config.pyw` para ajustar los colores, la tipografía y el diseño en vivo. La vista previa muestra los paneles seleccionados. Al actualizar una instalación existente, Glass importa automáticamente la posición, el tamaño y el orden guardados en `config_glass_interpreter.json`.
+
 **Atajos:**
 
 - `Esc` en la ventana de Glass: **cerrar Glass y detener LibreTranslate**.
 - `Ctrl + rueda del ratón` en la ventana de Glass: **cambiar el tamaño del texto**.
-- `Ctrl + clic izquierdo` en la ventana de Glass: **arrastrar y reordenar las ventanas**.
+- `F1`, `F2`, `F3`: **chat, dos paneles o cuatro paneles**.
+- `Ctrl + clic izquierdo y arrastre`: **reordenar los paneles**.
+- `Alt + rueda del ratón`: **ajustar el interlineado general**.
+- Doble clic en una transcripción para editarla. `Ctrl + Enter` guarda y actualiza la traducción.
+- Pasa el cursor sobre un bloque para consultar su hora.
 - `Esc` en el timer: **cerrar únicamente el timer**.
 - `Espacio` en el timer: **silenciar el micrófono**.
 - `Ctrl + rueda del ratón` en el timer: **cambiar el tamaño del texto**.

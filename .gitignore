@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+apariencia_glass.json
+config_glass_interpreter.json
