@@ -42,6 +42,7 @@ COLORES = {
 ALTERNAR_TONOS = True
 MOSTRAR_TITULOS = True
 SIEMPRE_ENCIMA = True
+TRADUCCIONES_EN_CURSIVA = True
 
 CANALES = [
     ("en_es", "1. EN → ES (Traducción)"),
@@ -128,6 +129,9 @@ def leer_apariencia(tamano=13):
     ajustes["alternar_tonos"] = datos.get("alternar_tonos", ALTERNAR_TONOS) is True
     ajustes["mostrar_titulos"] = datos.get("mostrar_titulos", MOSTRAR_TITULOS) is True
     ajustes["siempre_encima"] = datos.get("siempre_encima", SIEMPRE_ENCIMA) is True
+    ajustes["traducciones_en_cursiva"] = datos.get(
+        "traducciones_en_cursiva", TRADUCCIONES_EN_CURSIVA,
+    ) is True
     for clave, base in COLORES.items():
         anterior = datos.get("transcripcion") if clave in ("ingles", "espanol") else None
         valor = datos.get(clave, anterior)
@@ -234,10 +238,18 @@ def aplicar_titulo(titulo, cuerpo, clave, ajustes):
         titulo.pack(fill="x", side="top", before=cuerpo)
 
 
+def prefijo_traduccion(panel, idioma):
+    if panel != "chat":
+        return ""
+    destino = "ES" if idioma == "en" else "EN"
+    return f"    {destino}: "
+
+
 def aplicar_estilo(texto, ajustes):
     fuente = ajustes["fuente"]
     tamano = ajustes["tamano"]
-    traduccion = (fuente, max(6, tamano - ajustes["diferencia"]), "italic")
+    estilo_traduccion = "italic" if ajustes["traducciones_en_cursiva"] else "roman"
+    traduccion = (fuente, max(6, tamano - ajustes["diferencia"]), estilo_traduccion)
     texto.configure(
         bg=ajustes["fondo"], fg=ajustes["ingles"],
         font=(fuente, tamano), spacing2=ajustes["interlineado"],

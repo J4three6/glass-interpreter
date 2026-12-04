@@ -3,9 +3,10 @@ from tkinter import colorchooser, font, ttk
 
 from glass_apariencia import (
     ALTERNAR_TONOS, BOTON, BOTON_ACTIVO, COLORES, LIMITES, MOSTRAR_TITULOS,
-    RUTA, SIEMPRE_ENCIMA, TINTA_BOTON, TITULOS_PANELES, VENTANA, TooltipTimestamp, aplicar_estilo,
+    RUTA, SIEMPRE_ENCIMA, TINTA_BOTON, TITULOS_PANELES, TRADUCCIONES_EN_CURSIVA,
+    VENTANA, TooltipTimestamp, aplicar_estilo,
     aplicar_titulo, bloque_bajo_raton, etiqueta_tono, guardar_apariencia,
-    leer_apariencia, leer_ventana, migrar_ajustes, ordenes_paneles,
+    leer_apariencia, leer_ventana, migrar_ajustes, ordenes_paneles, prefijo_traduccion,
 )
 
 
@@ -110,6 +111,11 @@ class Configuracion:
             cuerpo, text="Siempre encima", variable=self.siempre_encima,
             command=lambda: self.cambiar("siempre_encima", self.siempre_encima.get()),
         ).grid(row=fila, column=0, sticky="w", pady=4)
+        self.traducciones_en_cursiva = tk.BooleanVar(value=self.ajustes["traducciones_en_cursiva"])
+        ttk.Checkbutton(
+            cuerpo, text="Traducciones en cursiva", variable=self.traducciones_en_cursiva,
+            command=lambda: self.cambiar("traducciones_en_cursiva", self.traducciones_en_cursiva.get()),
+        ).grid(row=fila, column=1, sticky="w", pady=4)
         self.vigilancia = root.after(250, self.actualizar_selector)
 
         fila += 1
@@ -202,7 +208,7 @@ class Configuracion:
                 etiquetas = ("traduccion", etiqueta_tono(idioma, True, bloque))
                 if combinado:
                     etiquetas += ("separacion",)
-                texto.insert("end", f"    {destino.upper()}: {traduccion}", etiquetas)
+                texto.insert("end", prefijo_traduccion(clave, idioma) + traduccion, etiquetas)
             rangos.append((inicio, texto.index("end-1c"), f"[{hora}]"))
 
         texto.bind("<Motion>", lambda e: self.tooltip.seguir(e, bloque_bajo_raton(e, rangos)))
@@ -238,11 +244,13 @@ class Configuracion:
     def restablecer(self):
         self.ajustes = {
             "fuente": "Segoe UI", "alternar_tonos": ALTERNAR_TONOS,
-            "mostrar_titulos": MOSTRAR_TITULOS, "siempre_encima": SIEMPRE_ENCIMA, **COLORES,
+            "mostrar_titulos": MOSTRAR_TITULOS, "siempre_encima": SIEMPRE_ENCIMA,
+            "traducciones_en_cursiva": TRADUCCIONES_EN_CURSIVA, **COLORES,
         }
         self.alternar.set(ALTERNAR_TONOS)
         self.mostrar_titulos.set(MOSTRAR_TITULOS)
         self.siempre_encima.set(SIEMPRE_ENCIMA)
+        self.traducciones_en_cursiva.set(TRADUCCIONES_EN_CURSIVA)
         self.ajustes.update({clave: base for clave, (_, _, base) in LIMITES.items()})
         self.cambios.update(self.ajustes)
         self.fuente.set(self.ajustes["fuente"])

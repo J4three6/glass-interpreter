@@ -14,7 +14,7 @@ import libretranslate_manager as lt
 from glass_apariencia import (
     BOTON, BOTON_ACTIVO, LIMITES, TINTA_BOTON, TITULOS_PANELES, VENTANA, aplicar_estilo, etiqueta_tono,
     TooltipTimestamp, bloque_bajo_raton, guardar_apariencia, leer_apariencia,
-    leer_ventana, migrar_ajustes, ordenes_paneles, aplicar_titulo,
+    leer_ventana, migrar_ajustes, ordenes_paneles, aplicar_titulo, prefijo_traduccion,
 )
 
 try:
@@ -30,7 +30,7 @@ except Exception:
 # ============================================================
 
 APP_NAME = "Glass Interpreter"
-VERSION = "2.6"
+VERSION = "2.6.1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 URL_TRADUCCION = f"http://{lt.HOST}:{lt.PORT}/translate"
@@ -812,15 +812,11 @@ class CuadroTexto(tk.Frame):
     def _separador(self, grupo):
         return "\n\n" if grupo.get("nuevo_bloque") else "\n"
 
-    @staticmethod
-    def _prefijo(grupo):
-        if grupo.get("traduccion"):
-            destino = "ES" if grupo["idioma"] == "en" else "EN"
-            return "" if grupo.get("parcial") else f"    {destino}: "
-        return ""
-
     def _linea(self, grupo):
-        return self._prefijo(grupo) + grupo["texto"].strip()
+        texto = grupo["texto"].strip()
+        if grupo.get("traduccion") and not grupo.get("parcial"):
+            return prefijo_traduccion(self.clave, grupo["idioma"]) + texto
+        return texto
 
     def _renderizar(self, grupos):
         firma = tuple(
